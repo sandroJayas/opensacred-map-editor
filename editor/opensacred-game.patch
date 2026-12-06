@@ -23,7 +23,7 @@ index d25edc54..69af1114 100644
  # The scripts in Luau (#726): Luau built from mlua's vendored sources, so the game needs a C++
  # compiler too.
 diff --git a/crates/opensacred-game/src/command.rs b/crates/opensacred-game/src/command.rs
-index e53d507b..bae388c9 100644
+index e53d507b..e2a3b946 100644
 --- a/crates/opensacred-game/src/command.rs
 +++ b/crates/opensacred-game/src/command.rs
 @@ -144,6 +144,9 @@ enum Command {
@@ -36,7 +36,17 @@ index e53d507b..bae388c9 100644
      /// The named creatures within RADIUS cells of the hero (20 by default), the nearest first,
      /// each with what it is doing as a save keeps it (#3756)
      Doings { radius: Option<u32> },
-@@ -312,6 +315,11 @@ enum Command {
+@@ -273,6 +276,9 @@ enum Command {
+     },
+     /// The hero takes no damage, or takes it again; without a switch, toggles
+     God { on: Option<Switch> },
++    /// Keeps the window above the others, so that it draws where other windows would cover it
++    /// (a screenshot by remote control), or among them again; without a switch, toggles
++    Top { on: Option<Switch> },
+     /// The hero goes straight where it is sent, through walls and over water, on the ground's
+     /// level, or walks again; without a switch, toggles
+     Fly { on: Option<Switch> },
+@@ -312,6 +318,11 @@ enum Command {
      },
      /// Run a script: a command a line, # before a comment
      Exec { file: PathBuf },
@@ -48,7 +58,7 @@ index e53d507b..bae388c9 100644
  }
  
  /// What `arts` does before it lists the hero's arts.
-@@ -454,7 +462,7 @@ fn parse_at(text: &str) -> Result<At, String> {
+@@ -454,7 +465,7 @@ fn parse_at(text: &str) -> Result<At, String> {
  }
  
  /// `x,y` of a grid position.
@@ -57,7 +67,7 @@ index e53d507b..bae388c9 100644
      let (x, y) = text.split_once(',').ok_or("expected X,Y")?;
      let number = |s: &str| s.trim().parse::<u32>().map_err(|e| format!("{s}: {e}"));
      Ok((number(x)?, number(y)?))
-@@ -1037,6 +1045,23 @@ fn panel(world: &mut World, on: Option<Switch>, key: &str, log: bool) -> Result<
+@@ -1037,6 +1048,23 @@ fn panel(world: &mut World, on: Option<Switch>, key: &str, log: bool) -> Result<
      Ok(Outcome::say(if shown { "shown" } else { "hidden" }))
  }
  
@@ -81,7 +91,7 @@ index e53d507b..bae388c9 100644
  /// Does `command`.
  fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
      let side = opensacred_data::world::SIDE as f32;
-@@ -1101,7 +1126,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
+@@ -1101,7 +1129,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
              Ok(Outcome { lines, wait: None })
          }
          Command::Quit => {
@@ -90,7 +100,7 @@ index e53d507b..bae388c9 100644
              Ok(Outcome::say("quitting"))
          }
          Command::Sector { at: (x, y) } => {
-@@ -1284,6 +1309,9 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
+@@ -1284,6 +1312,9 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
              world.resource_mut::<NextState<Play>>().set(play);
              Ok(Outcome::say(format!("{play:?}").to_lowercase()))
          }
@@ -100,7 +110,7 @@ index e53d507b..bae388c9 100644
          Command::Screenshot { file } => {
              screenshot::save(world, file.clone());
              Ok(Outcome::say(format!("saving {}", file.display())))
-@@ -1347,6 +1375,13 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
+@@ -1347,6 +1378,13 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
              console.set_open(open);
              Ok(Outcome::say(if open { "open" } else { "closed" }))
          }
@@ -114,7 +124,35 @@ index e53d507b..bae388c9 100644
          Command::Creatures { radius } => {
              in_game(world)?;
              Ok(Outcome {
-@@ -1942,6 +1977,8 @@ fn waited(world: &mut World) -> bool {
+@@ -1600,6 +1638,27 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
+             };
+             Ok(Outcome::say(debug::effect(world, id, effect, seconds)?))
+         }
++        Command::Top { on } => {
++            let mut windows = world.query::<&mut Window>();
++            let mut window = windows
++                .iter_mut(world)
++                .next()
++                .ok_or("the game has no window")?;
++            let top = on.map_or(
++                window.window_level != bevy::window::WindowLevel::AlwaysOnTop,
++                |on| on == Switch::On,
++            );
++            window.window_level = if top {
++                bevy::window::WindowLevel::AlwaysOnTop
++            } else {
++                bevy::window::WindowLevel::Normal
++            };
++            Ok(Outcome::say(if top {
++                "the window stays above the others"
++            } else {
++                "the window stands among the others"
++            }))
++        }
+         Command::God { on } => {
+             in_game(world)?;
+             let on = hero_switch::<fight::Immortal>(world, on)?;
+@@ -1942,6 +2001,8 @@ fn waited(world: &mut World) -> bool {
      }
      let done = match &world.resource::<Script>().waiting {
          None => return true,
@@ -856,18 +894,19 @@ index 5603ffc3..20e058ca 100644
  fn clamped(scroll: Vec2) -> Vec2 {
      scroll.clamp(Vec2::ZERO, SIZE - bar::SCREEN)
 diff --git a/docs/10-game-tools.md b/docs/10-game-tools.md
-index b9abfd6d..a572e356 100644
+index b9abfd6d..3c488f57 100644
 --- a/docs/10-game-tools.md
 +++ b/docs/10-game-tools.md
-@@ -164,6 +164,7 @@ The line is split at blanks, single or double quotes keeping blanks within a wor
+@@ -164,6 +164,8 @@ The line is split at blanks, single or double quotes keeping blanks within a wor
  | `state` | the app's state, the hero, the clock, the frames, the drops nearest the hero, the compass's targets (the overlay's values) | |
  | `seed` | the run's seed of its rolls and the game's (#1644) | `--seed` |
  | `creatures [RADIUS]` | the creatures within RADIUS cells of the hero (20), the nearest first: an id, the type, the cell (and the floor inside), the health, the level, hostile or peaceful, awake, fighting, a champion or a boss, dying, a dialogue; as the original's driver lists them (#523) | |
 +| `open [RADIUS]` | the hero opens the nearest container within RADIUS cells (5) that it may open, as a click on it does: it walks there, opens it and throws what it holds (`containers::open_nearest`) | |
++| `top [on\|off]` | keeps the window above the others, so that it draws where other windows would cover it (a screenshot by remote control), or among them again; without a switch it toggles | |
  | `doings [RADIUS]` | the named creatures within RADIUS cells of the hero (20), the nearest first: the id, the name a save refers to it by (`names`), the distance in cells and what it is doing as a save keeps it (`doings::Doing`, #3756) | |
  | `unsaved [RADIUS]` | the named creatures within RADIUS cells of the hero (20), the nearest first, each with the components of the game it bears that neither a save keeps nor a load makes again (`doings::SAVED`, `doings::DERIVED`, #3756): what a save still loses of it | |
  | `stashes [RADIUS]` | the hidden stashes and the scripts' mouse events within RADIUS cells of the hero (20), the nearest first: each its cell, its function, its text's name, its uses and its look, and their count in all (#1518, #1584) | |
-@@ -317,3 +318,53 @@ Every key is in a file of its own, `controls.toml` beside `settings.toml` (#1553
+@@ -317,3 +319,53 @@ Every key is in a file of its own, `controls.toml` beside `settings.toml` (#1553
  
  F10 shows these keys in the game, with the console's, by where the keys work (a module `help`, 2026-10-19, #196); the command `keys on|off` shows and hides it.
  Its words are Fluent messages of `crates/opensacred-game/text/en-US/help.ftl`, embedded in the game, the game's own texts beside the original's converted `global.ftl` (`own_texts`, #1986).

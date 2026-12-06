@@ -312,7 +312,8 @@ pub enum EdCommand {
         kind: LifeKind,
         kind_type: Option<u32>,
     },
-    /// The life's types of the kind chosen that WORDS find, with their numbers
+    /// The life's types of the kind chosen that WORDS find, with their numbers, the palette's
+    /// search set to them
     LifeFind { words: Vec<String> },
     /// How the life's tools place: a creature's group, level (0 its area's), boss and side; a
     /// chest's value and random items; whether a portal leads back
@@ -836,8 +837,14 @@ pub fn execute(world: &mut World, command: EdCommand) -> Result<Vec<String>, Str
         }
         EdCommand::LifeFind { words } => {
             let catalog = lives::catalog(world)?;
-            let kind = world.resource::<Lives>().kind;
-            let found = lives::listed(&catalog, kind, &words.join(" "));
+            let search = words.join(" ");
+            let kind = {
+                let mut state = world.resource_mut::<Lives>();
+                state.search.clone_from(&search);
+                state.page = 0;
+                state.kind
+            };
+            let found = lives::listed(&catalog, kind, &search);
             let mut lines = vec![format!("{} types", found.len())];
             lines.extend(found.iter().take(15).map(|(kind, name, foe)| {
                 let foe = if *foe == Some(true) { ", a foe" } else { "" };

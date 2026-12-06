@@ -6,6 +6,9 @@ Edit the world of Ancaria in a window that draws it as the game does, or let an 
 This is an unofficial tool, made beside OpenSacred and not part of it.
 It contains no game files: you need your own copy of Sacred Gold, converted by OpenSacred's converter.
 
+![A new area east of the starting village: a farmhouse copied twice from the village, a road, firs and bushes](docs/screenshots/new-area.jpg)
+*A new area made on the world's empty grid, a farmhouse of the starting village stamped twice, a road painted, firs and bushes scattered: all made with `opensacred-mapedit`'s operations, the ones agents use.*
+
 ## What you can do
 
 - **Ground:** paint tile sets by the world's own patterns, blends and decals, blocked cells, ground types and settlements; brush, rectangle, fill and eyedropper.
@@ -17,6 +20,15 @@ It contains no game files: you need your own copy of Sacred Gold, converted by O
 - **Agents:** the same operations headless, through a command line and an MCP server (53 tools), with diagram maps and true views to check the work.
 
 The [guide](docs/guide.md) tells everything in detail.
+
+## Screenshots
+
+| | |
+|---|---|
+| ![The Objects palette: trees with their pictures, a search and groups](docs/screenshots/objects.jpg) | ![The Life palette: wolves found by a search, a group's size, level and side, and the guard chosen](docs/screenshots/life.jpg) |
+| **Objects:** the world's trees, bushes, rocks and fences with their pictures, by search and group; the brush places or scatters them. | **Life:** creatures by name, placed alone or as a group, of a level and a side; items, chests and portals beside them. |
+| ![The Areas panel: a new area's music, region, weather and ambience](docs/screenshots/areas.jpg) | ![The blocked cells tinted red over the world](docs/screenshots/blocked-overlay.jpg) |
+| **Areas:** a new area's music, region, weather and ambience, each stepped through the values the world uses. | **Overlays:** the cells that block walkers, here tinted red; heights, ground types and special codes too. |
 
 ## How it is made
 
@@ -89,6 +101,7 @@ To move on, change the revision in `editor/OPENSACRED_REV` and in the root `Carg
 ## Legal
 
 The repository holds no game files and no converted assets, and quotes none of the game's texts; the editor reads your own converted copy.
+The screenshots in `docs/screenshots` show the game's world as the editor draws it, to illustrate the tool.
 Sacred and Ancaria belong to their owners; this project is not affiliated with them.
 
 ## License

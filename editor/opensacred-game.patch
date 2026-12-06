@@ -1,0 +1,995 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 40e08c68..803e4404 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -13,6 +13,7 @@ publish = false
+ opensacred-data = { path = "crates/opensacred-data" }
+ opensacred-formats = { path = "crates/opensacred-formats" }
+ opensacred-locate = { path = "crates/opensacred-locate" }
++opensacred-mapedit = { path = "crates/opensacred-mapedit" }
+ opensacred-rules = { path = "crates/opensacred-rules" }
+ opensacred-scripts = { path = "crates/opensacred-scripts" }
+ 
+diff --git a/crates/opensacred-game/Cargo.toml b/crates/opensacred-game/Cargo.toml
+index d25edc54..69af1114 100644
+--- a/crates/opensacred-game/Cargo.toml
++++ b/crates/opensacred-game/Cargo.toml
+@@ -26,6 +26,7 @@ fluent-syntax.workspace = true
+ jiff.workspace = true
+ kira.workspace = true
+ opensacred-data.workspace = true
++opensacred-mapedit.workspace = true
+ opensacred-rules.workspace = true
+ # The scripts in Luau (#726): Luau built from mlua's vendored sources, so the game needs a C++
+ # compiler too.
+diff --git a/crates/opensacred-game/src/command.rs b/crates/opensacred-game/src/command.rs
+index e53d507b..bae388c9 100644
+--- a/crates/opensacred-game/src/command.rs
++++ b/crates/opensacred-game/src/command.rs
+@@ -144,6 +144,9 @@ enum Command {
+     /// The creatures within RADIUS cells of the hero (20 by default), the nearest first, as the
+     /// original's driver lists them
+     Creatures { radius: Option<u32> },
++    /// The hero opens the nearest container within RADIUS cells (5 by default), as a click on it
++    /// does
++    Open { radius: Option<u32> },
+     /// The named creatures within RADIUS cells of the hero (20 by default), the nearest first,
+     /// each with what it is doing as a save keeps it (#3756)
+     Doings { radius: Option<u32> },
+@@ -312,6 +315,11 @@ enum Command {
+     },
+     /// Run a script: a command a line, # before a comment
+     Exec { file: PathBuf },
++    /// The map editor's commands (--editor)
++    Ed {
++        #[command(subcommand)]
++        action: crate::editor::EdCommand,
++    },
+ }
+ 
+ /// What `arts` does before it lists the hero's arts.
+@@ -454,7 +462,7 @@ fn parse_at(text: &str) -> Result<At, String> {
+ }
+ 
+ /// `x,y` of a grid position.
+-fn parse_position(text: &str) -> Result<(u32, u32), String> {
++pub(crate) fn parse_position(text: &str) -> Result<(u32, u32), String> {
+     let (x, y) = text.split_once(',').ok_or("expected X,Y")?;
+     let number = |s: &str| s.trim().parse::<u32>().map_err(|e| format!("{s}: {e}"));
+     Ok((number(x)?, number(y)?))
+@@ -1037,6 +1045,23 @@ fn panel(world: &mut World, on: Option<Switch>, key: &str, log: bool) -> Result<
+     Ok(Outcome::say(if shown { "shown" } else { "hidden" }))
+ }
+ 
++/// Ends the program as a window closed by its button does: its windows first, and the app once
++/// none is left (the window plugin's exit condition). An exit sent while a window stands can
++/// deadlock on macOS: the render thread, dropping the last hold on the window, waits for the main
++/// thread, which waits for the render thread to end.
++pub fn quit(world: &mut World) {
++    let windows: Vec<Entity> = world
++        .query_filtered::<Entity, With<Window>>()
++        .iter(world)
++        .collect();
++    if windows.is_empty() {
++        world.write_message(AppExit::Success);
++    }
++    for window in windows {
++        world.despawn(window);
++    }
++}
++
+ /// Does `command`.
+ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
+     let side = opensacred_data::world::SIDE as f32;
+@@ -1101,7 +1126,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
+             Ok(Outcome { lines, wait: None })
+         }
+         Command::Quit => {
+-            world.write_message(AppExit::Success);
++            quit(world);
+             Ok(Outcome::say("quitting"))
+         }
+         Command::Sector { at: (x, y) } => {
+@@ -1284,6 +1309,9 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
+             world.resource_mut::<NextState<Play>>().set(play);
+             Ok(Outcome::say(format!("{play:?}").to_lowercase()))
+         }
++        Command::Ed { action } => {
++            crate::editor::execute(world, action).map(|lines| Outcome { lines, wait: None })
++        }
+         Command::Screenshot { file } => {
+             screenshot::save(world, file.clone());
+             Ok(Outcome::say(format!("saving {}", file.display())))
+@@ -1347,6 +1375,13 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
+             console.set_open(open);
+             Ok(Outcome::say(if open { "open" } else { "closed" }))
+         }
++        Command::Open { radius } => {
++            in_game(world)?;
++            Ok(Outcome {
++                lines: vec![crate::containers::open_nearest(world, radius.unwrap_or(5))?],
++                wait: None,
++            })
++        }
+         Command::Creatures { radius } => {
+             in_game(world)?;
+             Ok(Outcome {
+@@ -1942,6 +1977,8 @@ fn waited(world: &mut World) -> bool {
+     }
+     let done = match &world.resource::<Script>().waiting {
+         None => return true,
++        // The editor's view drawn whole.
++        Some(Waiting::Ready) if crate::editor::open(world) => crate::editor::ready(world),
+         Some(Waiting::Ready) => {
+             // A hero that a command put somewhere has landed there (`hero::land`).
+             let hero = world
+diff --git a/crates/opensacred-game/src/containers.rs b/crates/opensacred-game/src/containers.rs
+index 756e7d79..3fdac0ca 100644
+--- a/crates/opensacred-game/src/containers.rs
++++ b/crates/opensacred-game/src/containers.rs
+@@ -98,6 +98,14 @@ const NO_WALK_WITHIN: f32 = 100.0;
+ /// The frames that the hero waits for its walk to a container to be ordered.
+ const WALK_BEGINS_WITHIN: u8 = 10;
+ 
++/// What an opening takes besides: the game's speed, the town stash's window, and the fills of the
++/// map's chests.
++type Besides<'w> = (
++    Res<'w, hero::GameSpeed>,
++    (ResMut<'w, crate::town_stash::Opened>, ResMut<'w, Shown>),
++    Option<Res<'w, crate::life::Fills>>,
++);
++
+ /// The container that the hero was sent to by a click, which it opens as it stands near once its
+ /// walk there ends, and whether the walk began, and the frames it waited for it.
+ #[derive(Component)]
+@@ -153,6 +161,35 @@ fn opening_sound(kind: u32, heads: bool) -> Option<sfx::Of> {
+     }
+ }
+ 
++/// Sends the hero to open the nearest container within `radius` cells that it may open, as a
++/// click on it does ([`pick`]; the command `open`); a line of which.
++pub(crate) fn open_nearest(world: &mut World, radius: u32) -> Result<String, String> {
++    let (hero, from) = world
++        .query::<(Entity, &Transform, &Body)>()
++        .iter(world)
++        .next()
++        .map(|(entity, transform, _)| (entity, transform.translation))
++        .ok_or("the hero is not in the world yet")?;
++    #[expect(clippy::cast_precision_loss, reason = "a few cells")]
++    let reach = radius as f32 * crate::iso::CELL;
++    let (container, kind, point, level) = world
++        .query::<(Entity, &Container, &Object)>()
++        .iter(world)
++        .filter(|(_, container, object)| container.opens() && object.at.distance(from) <= reach)
++        .min_by(|a, b| a.2.at.distance(from).total_cmp(&b.2.at.distance(from)))
++        .map(|(entity, container, object)| (entity, container.kind, object.at, object.level))
++        .ok_or_else(|| format!("no container to open within {radius} cells"))?;
++    if let Some(mut body) = world.get_mut::<Body>(hero) {
++        if walks_to(from, point) {
++            body.send_onto(point, level);
++        } else {
++            body.stop();
++        }
++    }
++    world.entity_mut(hero).insert(Opens(container, false, 0));
++    Ok(format!("the hero goes to open {container} (type {kind})"))
++}
++
+ /// On a press of the left button that went to no attack, the container that the cursor picks
+ /// (`under_cursor`), where the hero may open it, becomes the hero's to open, and the hero goes to its own point (`0x53A170`) on its level, as from a building's floor
+ /// out to a chest behind its wall (#1978), or stands where it is within 100 of it (`0x53A856`), in
+@@ -219,10 +256,7 @@ fn open(
+         ResMut<Heights>,
+         Option<Res<crate::crowd::Crowd>>,
+     ),
+-    (speed, mut stash): (
+-        Res<hero::GameSpeed>,
+-        (ResMut<crate::town_stash::Opened>, ResMut<Shown>),
+-    ),
++    (speed, mut stash, life): Besides,
+     mut dice: ResMut<crate::drops::Dice>,
+     (mut sounds, settings): (
+         MessageWriter<sfx::Play>,
+@@ -293,18 +327,26 @@ fn open(
+             }
+             continue;
+         }
+-        if let Some(function) = container.function.clone() {
++        // A chest of the map's life fills by its own `FillChest`s (`life::Fills`).
++        let added = life
++            .as_deref()
++            .and_then(|life| life.0.get(&container.index).cloned());
++        if container.function.is_some() || added.is_some() {
++            let function = container.function.clone();
+             let opened = opens.0;
+             commands.queue(move |world: &mut World| {
+-                match crate::scripts::run_function(world, &function) {
+-                    Ok(lines) => {
+-                        for line in lines {
+-                            debug!("containers: {line}");
++                if let Some(function) = &function {
++                    match crate::scripts::run_function(world, function) {
++                        Ok(lines) => {
++                            for line in lines {
++                                debug!("containers: {line}");
++                            }
+                         }
++                        Err(e) => warn!("containers: {e}"),
+                     }
+-                    Err(e) => warn!("containers: {e}"),
+                 }
+-                let fills = take_fills(world);
++                let mut fills = take_fills(world);
++                fills.extend(added.unwrap_or_default());
+                 if let Err(e) = world.run_system_cached_with(fill, (opened, fills)) {
+                     warn!("containers: {e}");
+                 }
+diff --git a/crates/opensacred-game/src/daynight.rs b/crates/opensacred-game/src/daynight.rs
+index f02eb880..005d1ad8 100644
+--- a/crates/opensacred-game/src/daynight.rs
++++ b/crates/opensacred-game/src/daynight.rs
+@@ -448,6 +448,14 @@ pub struct Night {
+ }
+ 
+ impl Night {
++    /// Full daylight: the frame left as it is drawn, as the map editor shows the world.
++    pub fn day() -> Self {
++        Self {
++            params: Vec4::new(0.0, 0.0, 1.0, 0.0),
++            ..Self::default()
++        }
++    }
++
+     /// The colour by which the night's pass multiplies the frame at its texture coordinates `uv`,
+     /// as `night.wesl` takes it (the renderer's tables `0x417F00`, the sources' sum `0x41B510`):
+     /// the dark's level and each source's radius less its distance on the original's screen, at
+diff --git a/crates/opensacred-game/src/files.rs b/crates/opensacred-game/src/files.rs
+index 97efd387..a85df926 100644
+--- a/crates/opensacred-game/src/files.rs
++++ b/crates/opensacred-game/src/files.rs
+@@ -1,8 +1,9 @@
+ //! The game's files (#699; PLAN.md ADR-05): the converter's `assets/` in layers. A path takes the
+-//! first layer that has it: the loose directory itself (debugging, HD packs and mods in the
+-//! making), then the overlay archives in its `overlays/` (HD packs, mods), then the base archives
+-//! beside the loose files, each set in the order of the archives' names. The archives are ZIP
+-//! files whose paths are the loose files' ([`opensacred_data::archive`]).
++//! first layer that has it: the directories of `--mod` (a map project's changed files, read anew
++//! at every use), then the loose directory itself (debugging, HD packs and mods in the making),
++//! then the overlay archives in its `overlays/` (HD packs, mods), then the base archives beside
++//! the loose files, each set in the order of the archives' names. The archives are ZIP files
++//! whose paths are the loose files' ([`opensacred_data::archive`]).
+ //!
+ //! Both readers go through the layers: Bevy's asset server through [`AssetFiles`], the default
+ //! asset source, and the game's own reads of tables, sectors and atlases through [`read`],
+@@ -42,10 +43,12 @@ fn invalid(what: &str) -> io::Error {
+     io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
+ }
+ 
+-/// The assets' layers: the loose directory, then the overlay and the base archives.
++/// The assets' layers: the mods' directories, the loose directory, then the overlay and the base
++/// archives.
+ #[derive(Debug)]
+ pub struct Layers {
+     root: PathBuf,
++    mods: Vec<PathBuf>,
+     archives: Vec<Archive>,
+ }
+ 
+@@ -75,10 +78,29 @@ impl Layers {
+         archives.extend(archives_in(root)?);
+         Ok(Self {
+             root: root.to_owned(),
++            mods: Vec::new(),
+             archives,
+         })
+     }
+ 
++    /// The layers with the directories `mods` before them all, the first first.
++    pub fn with_mods(mut self, mods: &[PathBuf]) -> Self {
++        mods.clone_into(&mut self.mods);
++        self
++    }
++
++    /// The file that the first mod that has `path` gives it.
++    fn modded(&self, path: &Path) -> Option<PathBuf> {
++        if self.mods.is_empty() {
++            return None;
++        }
++        let name = self.relative(path)?;
++        self.mods
++            .iter()
++            .map(|directory| directory.join(&name))
++            .find(|file| file.is_file())
++    }
++
+     /// The archives' count.
+     pub fn archives(&self) -> usize {
+         self.archives.len()
+@@ -94,8 +116,11 @@ impl Layers {
+         self.archives.iter().find_map(|archive| archive.read(name))
+     }
+ 
+-    /// The data of `path`: the loose file's, else an archive's.
++    /// The data of `path`: a mod's, else the loose file's, else an archive's.
+     pub fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
++        if let Some(file) = self.modded(path) {
++            return fs::read(file);
++        }
+         if path.is_file() {
+             return fs::read(path);
+         }
+@@ -104,22 +129,29 @@ impl Layers {
+             .unwrap_or_else(|| Err(not_found(path)))
+     }
+ 
+-    /// Whether `path` is a loose file or an archive's entry.
++    /// Whether `path` is a mod's file, a loose file or an archive's entry.
+     pub fn exists(&self, path: &Path) -> bool {
+-        path.exists()
++        self.modded(path).is_some()
++            || path.exists()
+             || self
+                 .relative(path)
+                 .is_some_and(|name| self.archives.iter().any(|a| a.contains(&name)))
+     }
+ 
+-    /// The names directly in the directory `dir`, loose or archived, sorted.
++    /// The names directly in the directory `dir`, modded, loose or archived, sorted.
+     fn names_in(&self, dir: &Path) -> io::Result<BTreeSet<String>> {
+         let mut names = BTreeSet::new();
+         let mut found = false;
+-        if let Ok(entries) = fs::read_dir(dir) {
+-            found = true;
+-            for entry in entries.filter_map(Result::ok) {
+-                names.insert(entry.file_name().to_string_lossy().into_owned());
++        let modded = self
++            .relative(dir)
++            .into_iter()
++            .flat_map(|name| self.mods.iter().map(move |m| m.join(&name)));
++        for directory in std::iter::once(dir.to_owned()).chain(modded) {
++            if let Ok(entries) = fs::read_dir(directory) {
++                found = true;
++                for entry in entries.filter_map(Result::ok) {
++                    names.insert(entry.file_name().to_string_lossy().into_owned());
++                }
+             }
+         }
+         if let Some(prefix) = self.relative(dir) {
+@@ -155,9 +187,10 @@ fn not_found(path: &Path) -> io::Error {
+ 
+ static LAYERS: OnceLock<Layers> = OnceLock::new();
+ 
+-/// Opens the assets' layers at `root`, once; the number of archives.
+-pub fn init(root: &Path) -> io::Result<usize> {
+-    let layers = Layers::open(root)?;
++/// Opens the assets' layers at `root` with the directories `mods` before them, once; the number
++/// of archives.
++pub fn init(root: &Path, mods: &[PathBuf]) -> io::Result<usize> {
++    let layers = Layers::open(root)?.with_mods(mods);
+     let count = layers.archives();
+     // A second call keeps the first layers.
+     let _ = LAYERS.set(layers);
+@@ -190,6 +223,11 @@ pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
+     String::from_utf8(read(path)?).map_err(|_| invalid("an asset file not in UTF-8"))
+ }
+ 
++/// Whether a mod's directory gives the asset file at `path`.
++pub fn modded(path: impl AsRef<Path>) -> bool {
++    layers().is_some_and(|layers| layers.modded(path.as_ref()).is_some())
++}
++
+ /// Whether the asset file at `path` exists, loose or archived.
+ pub fn exists(path: impl AsRef<Path>) -> bool {
+     match layers() {
+@@ -254,14 +292,17 @@ impl Seek for Opened {
+ /// Opens the asset file at `path` for reading, buffered.
+ pub fn open(path: impl AsRef<Path>) -> io::Result<Opened> {
+     let path = path.as_ref();
++    if let Some(file) = layers().and_then(|layers| layers.modded(path)) {
++        return Ok(Opened::File(BufReader::new(File::open(file)?)));
++    }
+     if path.is_file() || layers().is_none() {
+         return Ok(Opened::File(BufReader::new(File::open(path)?)));
+     }
+     read(path).map(|data| Opened::Memory(Cursor::new(data)))
+ }
+ 
+-/// The default asset source of Bevy's asset server over the layers: a loose file first, through
+-/// Bevy's own file reader, then the archives.
++/// The default asset source of Bevy's asset server over the layers: a mod's file first, then a
++/// loose file, through Bevy's own file reader, then the archives.
+ pub struct AssetFiles {
+     loose: FileAssetReader,
+ }
+@@ -282,6 +323,12 @@ fn archived(path: &Path) -> Option<Vec<u8>> {
+ 
+ impl AssetReader for AssetFiles {
+     async fn read<'a>(&'a self, path: &'a Path) -> Result<Box<dyn Reader + 'a>, AssetReaderError> {
++        if let Some(data) = layers()
++            .and_then(|layers| layers.modded(&layers.root.join(path)))
++            .and_then(|file| fs::read(file).ok())
++        {
++            return Ok(Box::new(VecReader::new(data)));
++        }
+         match self.loose.read(path).await {
+             Ok(reader) => Ok(Box::new(reader)),
+             Err(AssetReaderError::NotFound(missing)) => match archived(path) {
+@@ -355,6 +402,40 @@ mod tests {
+         dir
+     }
+ 
++    #[test]
++    fn a_mods_file_comes_before_every_layer_and_is_read_anew() {
++        let root = scratch("mods");
++        zip(&root.join("world.zip"), &[("world/a.sector", b"base")]);
++        fs::create_dir_all(root.join("world")).unwrap();
++        fs::write(root.join("world/b.sector"), "loose").unwrap();
++        let first = scratch("mod-first");
++        let second = scratch("mod-second");
++        let layers = Layers::open(&root)
++            .unwrap()
++            .with_mods(&[first.clone(), second.clone()]);
++        let read = |name: &str| layers.read(&root.join(name)).unwrap();
++        assert_eq!(read("world/a.sector"), b"base");
++        // Written after the layers opened.
++        for (directory, text) in [(&second, "second"), (&first, "first")] {
++            fs::create_dir_all(directory.join("world")).unwrap();
++            fs::write(directory.join("world/a.sector"), text).unwrap();
++            assert_eq!(read("world/a.sector"), text.as_bytes());
++        }
++        fs::write(second.join("world/b.sector"), "modded").unwrap();
++        fs::write(second.join("world/c.sector"), "new").unwrap();
++        assert_eq!(read("world/b.sector"), b"modded");
++        assert!(layers.exists(&root.join("world/c.sector")));
++        assert_eq!(
++            layers.names_in(&root.join("world")).unwrap(),
++            ["a.sector", "b.sector", "c.sector"]
++                .map(str::to_owned)
++                .into()
++        );
++        for directory in [root, first, second] {
++            fs::remove_dir_all(directory).unwrap();
++        }
++    }
++
+     #[test]
+     fn a_path_takes_the_first_layer_that_has_it() {
+         let root = scratch("layers");
+diff --git a/crates/opensacred-game/src/game.rs b/crates/opensacred-game/src/game.rs
+index 4e234a7b..e3380196 100644
+--- a/crates/opensacred-game/src/game.rs
++++ b/crates/opensacred-game/src/game.rs
+@@ -33,6 +33,8 @@ pub enum AppState {
+     Loading,
+     /// A game.
+     InGame,
++    /// The map editor (`editor`), for the whole run.
++    Editor,
+ }
+ 
+ /// The heroes whose models have their own clips: the model, the clips of standing, walking and
+@@ -380,6 +382,7 @@ struct Loaded {
+     sets: crate::sets::Starting,
+     maker: arsenal::Maker,
+     carry: Option<crate::carry::Carry>,
++    life: crate::life::Added,
+ }
+ 
+ /// The record of creature `id` in `Creature.pak`: the hero's speeds (see `hero::Hero`) and the
+@@ -544,6 +547,9 @@ fn load(
+         .collect();
+     let difficulty = game.difficulty.unwrap_or_default();
+     let mut npcs = npcs::Npcs::read(shared, &scripts, &items, (difficulty, seed))?;
++    // The map's life, after the start script's records and before a save's, as every game of it
++    // places it (`life`).
++    let life = crate::life::add(assets, &mut npcs, |at| areas.get(&at).copied());
+     if let Some(saved) = played {
+         npcs.resume(saved, |at| areas.get(&at).copied());
+     }
+@@ -846,6 +852,7 @@ fn load(
+         sets,
+         maker,
+         carry: saved.map(|saved| crate::carry::Carry::of(&saved.hero)),
++        life,
+     })
+ }
+ 
+@@ -1201,6 +1208,8 @@ fn finish(
+         None => commands.remove_resource::<crate::carry::Carry>(),
+     }
+     commands.insert_resource(loaded.music);
++    commands.insert_resource(loaded.life.fills);
++    commands.insert_resource(loaded.life.portals);
+     commands.insert_resource(atmosphere::Atmosphere::default());
+     next.set(AppState::InGame);
+ }
+diff --git a/crates/opensacred-game/src/main.rs b/crates/opensacred-game/src/main.rs
+index 7a370f72..48c48a23 100644
+--- a/crates/opensacred-game/src/main.rs
++++ b/crates/opensacred-game/src/main.rs
+@@ -93,6 +93,7 @@ mod dwarf_burrows;
+ mod dwarf_fires;
+ mod dwarf_greeds;
+ mod dwarf_magics;
++mod editor;
+ mod effects;
+ mod element_stones;
+ mod elf_sights;
+@@ -171,6 +172,7 @@ mod laser_impacts;
+ mod lava_bursts;
+ mod lens_creatures;
+ mod level_sparks;
++mod life;
+ mod light_blades;
+ mod light_strikes;
+ mod lightning_strikes;
+@@ -331,6 +333,16 @@ struct Cli {
+     /// build assets in the user's data directory (%LOCALAPPDATA%\OpenSacred on Windows)
+     #[arg(long)]
+     assets: Option<PathBuf>,
++    /// A directory of changed files, laid out as the assets', read before them; may be given more
++    /// than once, the first first
++    #[arg(long = "mod", value_name = "DIR")]
++    mods: Vec<PathBuf>,
++    /// Run the map editor on the map project in this directory, made there if there is none
++    #[arg(long, value_name = "PROJECT")]
++    editor: Option<PathBuf>,
++    /// The sector that the editor opens at, as X,Y on the 100 x 100 grid
++    #[arg(long, value_name = "X,Y", value_parser = command::parse_position, requires = "editor")]
++    editor_at: Option<(u32, u32)>,
+     /// The settings file, instead of settings.toml in the user's configuration directory
+     /// (%APPDATA%\OpenSacred on Windows)
+     #[arg(long, value_name = "FILE")]
+@@ -427,8 +439,27 @@ fn run(cli: Cli) -> Result<AppExit> {
+     let given = cli.assets.clone().unwrap_or_else(default_assets);
+     let assets = std::path::absolute(&given)
+         .map_err(|e| anyhow::anyhow!("resolving {}: {e}", given.display()))?;
+-    // The assets' layers: the loose files, then the archives (#699).
+-    files::init(&assets).map_err(|e| anyhow::anyhow!("opening {}: {e}", assets.display()))?;
++    // The map editor's project, whose changed files it reads first, held by the editor; its
++    // remote control takes the agents' operations on a port that the project's lock tells.
++    let editor_port = match (&cli.editor, cli.remote) {
++        (None, _) => None,
++        (Some(_), Some(Some(port))) => Some(port),
++        (Some(_), _) => Some(remote::free_port()?),
++    };
++    let editor = cli
++        .editor
++        .as_deref()
++        .zip(editor_port)
++        .map(|(project, port)| editor::Config::open(project, &assets, cli.editor_at, port))
++        .transpose()?;
++    let mods: Vec<PathBuf> = editor
++        .iter()
++        .map(editor::Config::layer)
++        .chain(cli.mods.iter().cloned())
++        .collect();
++    // The assets' layers: the mods, the loose files, then the archives (#699).
++    files::init(&assets, &mods)
++        .map_err(|e| anyhow::anyhow!("opening {}: {e}", assets.display()))?;
+     let world = terrain::read_world(&assets)?;
+     let dungeons = daynight::Dungeons::of(&world);
+     // A converted texture of `texture.pak`, relative to the asset directory.
+@@ -459,8 +490,13 @@ fn run(cli: Cli) -> Result<AppExit> {
+     // A screenshot, a recording and a benchmark run in a window of the given size, so that their
+     // frames do not depend on the monitor.
+     let fixed = cli.screenshot.is_some() || cli.record.is_some() || cli.benchmark.is_some();
+-    // A run driven by a script, from afar or for a frame plays no movie by itself (#1946).
+-    let driven = fixed || cli.remote.is_some() || cli.exec.is_some() || cli.script.is_some();
++    // A run driven by a script, from afar or for a frame plays no movie by itself (#1946), nor
++    // does the editor.
++    let driven = fixed
++        || cli.remote.is_some()
++        || cli.exec.is_some()
++        || cli.script.is_some()
++        || editor.is_some();
+     let movies = movies::Automatic(settings.movies.show && !driven);
+     if cli.windowed || cli.hidden || fixed {
+         settings.display.mode = settings::Mode::Windowed;
+@@ -501,7 +537,11 @@ fn run(cli: Cli) -> Result<AppExit> {
+             })
+             .set(WindowPlugin {
+                 primary_window: Some(Window {
+-                    title: "OpenSacred".into(),
++                    title: if editor.is_some() {
++                        "OpenSacred Map Editor".into()
++                    } else {
++                        "OpenSacred".into()
++                    },
+                     // The size in physical pixels, whatever the desktop's scaling.
+                     resolution: WindowResolution::new(
+                         settings.display.width,
+@@ -521,6 +561,8 @@ fn run(cli: Cli) -> Result<AppExit> {
+                     visible: !cli.hidden,
+                     ..default()
+                 }),
++                // The editor asks first whether to save what it changed.
++                close_when_requested: editor.is_none(),
+                 ..default()
+             })
+             .set(AssetPlugin {
+@@ -718,6 +760,7 @@ fn run(cli: Cli) -> Result<AppExit> {
+         laser_impacts::LaserImpactsPlugin,
+         lava_bursts::LavaBurstsPlugin,
+         level_sparks::LevelSparksPlugin,
++        life::LifePlugin,
+         light_blades::LightBladesPlugin,
+     ))
+     .add_plugins((
+@@ -921,7 +964,10 @@ fn run(cli: Cli) -> Result<AppExit> {
+     app.insert_resource(game::Launch(cli.game.clone()));
+     app.insert_resource(game::Request(cli.game));
+     app.insert_resource(movies);
+-    if named {
++    if let Some(editor) = editor {
++        app.add_plugins(editor::EditorPlugin::new(editor));
++        app.insert_state(game::AppState::Editor);
++    } else if named {
+         app.insert_state(game::AppState::Loading);
+     } else {
+         // The start's logos before the main menu (#1946).
+@@ -957,7 +1003,9 @@ fn run(cli: Cli) -> Result<AppExit> {
+         script.push(command::script_lines(&text));
+     }
+     app.insert_resource(script);
+-    if let Some(port) = cli.remote {
++    if let Some(port) = editor_port {
++        app.add_plugins(remote::RemoteControlPlugin::on(port));
++    } else if let Some(port) = cli.remote {
+         app.add_plugins(remote::RemoteControlPlugin::new(port)?);
+     }
+     Ok(app.run())
+diff --git a/crates/opensacred-game/src/overlay.rs b/crates/opensacred-game/src/overlay.rs
+index caa2166e..46be484e 100644
+--- a/crates/opensacred-game/src/overlay.rs
++++ b/crates/opensacred-game/src/overlay.rs
+@@ -347,6 +347,7 @@ impl Probe<'_, '_> {
+             (Some(AppState::InGame), Some(play)) if *play.get() == Play::Paused => "paused",
+             (Some(AppState::InGame), _) => "game",
+             (Some(AppState::Loading), _) => "loading",
++            (Some(AppState::Editor), _) => "editor",
+             _ => "menu",
+         };
+         let window = self.windows.iter().next().map(|window| {
+diff --git a/crates/opensacred-game/src/remote.rs b/crates/opensacred-game/src/remote.rs
+index b6088e0f..5207d0c6 100644
+--- a/crates/opensacred-game/src/remote.rs
++++ b/crates/opensacred-game/src/remote.rs
+@@ -18,7 +18,9 @@
+ //!   or `{"wheel": 1}`, in the window's pixels: the keys and clicks go through the game's own code,
+ //!   the menus' and the console's too, and the system's cursor stays where it is;
+ //! - `opensacred/screenshot {"path": …}`: saves the next frame; the client waits for the file;
+-//! - `opensacred/logs {"after": n}`: the log's records numbered `n` and later.
++//! - `opensacred/logs {"after": n}`: the log's records numbered `n` and later;
++//! - `opensacred/editor {"request": {"op": …}, "author": …}`: in the map editor, one of its
++//!   operations (`opensacred_mapedit::ops`), made in the author's name (`editor::agent`).
+ //!
+ //! Bevy's `world.mutate_components` goes through the game's `mutate_components`, which answers an
+ //! error for an entity that is gone instead of ending the game (#456).
+@@ -504,8 +506,14 @@ fn record_key(session: &str, directory: &std::path::Path) -> String {
+     format!("{session}-{:016x}", fnv1a(text.as_bytes()))
+ }
+ 
++/// `opensacred/editor`.
++fn editor(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
++    let params = params.unwrap_or(Value::Null);
++    crate::editor::agent_call(world, &params).map_err(failure)
++}
++
+ /// A port of the loopback that the system gives, free when asked.
+-fn free_port() -> anyhow::Result<u16> {
++pub fn free_port() -> anyhow::Result<u16> {
+     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+         .and_then(|listener| listener.local_addr())
+         .map(|address| address.port())
+@@ -584,6 +592,7 @@ impl Plugin for RemoteControlPlugin {
+                 .with_method_main("opensacred/input", input)
+                 .with_method_main("opensacred/screenshot", save)
+                 .with_method_main("opensacred/logs", logs)
++                .with_method_main("opensacred/editor", editor)
+                 // Added after Bevy's methods, it takes the name's place among them.
+                 .with_method_main(BRP_MUTATE_COMPONENTS_METHOD, mutate_components),
+             RemoteHttpPlugin::default().with_port(self.port),
+diff --git a/crates/opensacred-game/src/scene_tests.rs b/crates/opensacred-game/src/scene_tests.rs
+index e29f42ee..6df739b8 100644
+--- a/crates/opensacred-game/src/scene_tests.rs
++++ b/crates/opensacred-game/src/scene_tests.rs
+@@ -7,7 +7,8 @@
+ //! `tests/screenshots/scene.png` within a tolerance that absorbs the differences between GPUs. No
+ //! game files are needed, but a GPU adapter is (CI uses Mesa's software Vulkan, lavapipe), so the
+ //! test is ignored by default. `UPDATE_SCREENSHOTS=1` rewrites the reference; a failing run leaves
+-//! its image next to it as `scene.actual.png`.
++//! its image next to it as `scene.actual.png`. The map editor's tint over the cells (`editor`) is
++//! rendered over the same scene and must change it.
+ 
+ #![expect(
+     clippy::cast_possible_truncation,
+@@ -323,6 +324,8 @@ struct Scene {
+     statics: Option<statics::Statics>,
+     target: Handle<Image>,
+     look_at: Vec3,
++    /// The map editor's tint over the cells, if any.
++    overlay: Option<Mesh>,
+ }
+ 
+ #[expect(
+@@ -339,11 +342,18 @@ fn spawn_scene(
+     mut materials: ResMut<Assets<blended::Sorted>>,
+     mut sprite_materials: ResMut<Assets<statics::SpriteMaterial>>,
+     fade: Res<statics::Fade>,
+-    (mut grounds, mut pool): (
++    (mut grounds, mut pool, mut standard): (
+         ResMut<Assets<terrain::GroundMaterial>>,
+         ResMut<crate::sheet_pool::SheetPool>,
++        ResMut<Assets<StandardMaterial>>,
+     ),
+ ) {
++    if let Some(overlay) = scene.overlay.take() {
++        commands.spawn((
++            Mesh3d(meshes.add(overlay)),
++            MeshMaterial3d(standard.add(crate::editor::overlay_material())),
++        ));
++    }
+     if let Some(ground) = scene.ground.take() {
+         terrain::spawn(
+             &mut commands,
+@@ -409,10 +419,12 @@ fn settled(app: &App) -> bool {
+     loaded && !compiling
+ }
+ 
+-/// Renders the scene of `dir` and returns its pixels, once it has settled. One capture: on
+-/// Windows' software adapter (WARP) a second one never arrives.
+-fn render(dir: &Path) -> Vec<u8> {
++/// Renders the scene of `dir`, with the map editor's tint `tint` over it if given, and returns its
++/// pixels, once it has settled. One capture: on Windows' software adapter (WARP) a second one
++/// never arrives.
++fn render(dir: &Path, tint: Option<crate::editor::Tint>) -> Vec<u8> {
+     let (world, sector, sprites) = write_world(dir);
++    let overlay = tint.and_then(|tint| crate::editor::tint_mesh(&sector, tint));
+     let ground = terrain::build(
+         dir,
+         &world,
+@@ -462,6 +474,7 @@ fn render(dir: &Path) -> Vec<u8> {
+             statics: Some(statics),
+             target: target.clone(),
+             look_at,
++            overlay,
+         })
+         .add_systems(Startup, spawn_scene);
+     app.finish();
+@@ -537,7 +550,7 @@ fn reference() -> PathBuf {
+ #[ignore = "needs a GPU adapter (CI: Mesa's lavapipe)"]
+ fn the_scene_matches_its_screenshot() {
+     let dir = std::env::temp_dir().join(format!("opensacred-game-scene-{}", std::process::id()));
+-    let pixels = render(&dir);
++    let pixels = render(&dir, None);
+     fs::remove_dir_all(&dir).unwrap();
+     assert_eq!(pixels.len(), (WIDTH * HEIGHT * 4) as usize);
+     let reference = reference();
+@@ -561,3 +574,23 @@ fn the_scene_matches_its_screenshot() {
+         );
+     }
+ }
++
++#[test]
++#[ignore = "needs a GPU adapter (CI: Mesa's lavapipe)"]
++fn the_editors_tint_shows_over_the_scene() {
++    let dir =
++        std::env::temp_dir().join(format!("opensacred-game-scene-tint-{}", std::process::id()));
++    let plain = render(&dir, None);
++    let tinted = render(&dir, Some(crate::editor::Tint::Ground));
++    fs::remove_dir_all(&dir).unwrap();
++    let share = different_blocks(&plain, &tinted);
++    let image = std::env::temp_dir().join("scene.tinted.png");
++    write_png(&image, WIDTH, HEIGHT, &tinted);
++    // Every cell of the sector in view is tinted; the sprites stand over the tint.
++    assert!(
++        share > 0.5,
++        "{:.1} % of the blocks changed under the tint; its image is {}",
++        share * 100.0,
++        image.display()
++    );
++}
+diff --git a/crates/opensacred-game/src/terrain.rs b/crates/opensacred-game/src/terrain.rs
+index 2b948573..f63f2fe6 100644
+--- a/crates/opensacred-game/src/terrain.rs
++++ b/crates/opensacred-game/src/terrain.rs
+@@ -1166,9 +1166,14 @@ pub struct Decoded(Mutex<HashMap<u32, Arc<Once>>>);
+ type Once = OnceLock<Option<Arc<Rgba>>>;
+ 
+ impl Decoded {
++    /// The sheets it holds or is decoding.
++    pub fn count(&self) -> usize {
++        self.0.lock().map_or(0, |sheets| sheets.len())
++    }
++
+     /// Sheet `sheet`, which `decode` decodes unless another build has or is decoding it; that
+     /// one's build then waits for it.
+-    fn get(&self, sheet: u32, decode: impl FnOnce() -> Result<Rgba>) -> Result<Arc<Rgba>> {
++    pub fn get(&self, sheet: u32, decode: impl FnOnce() -> Result<Rgba>) -> Result<Arc<Rgba>> {
+         let cell = self
+             .0
+             .lock()
+@@ -1337,12 +1342,20 @@ fn mesh(sector: &Sector) -> Mesh {
+     .with_inserted_indices(Indices::U32(indices))
+ }
+ 
+-/// Reads the world index, `world/world.ron`.
++/// Reads the world index, `world/world.ron`. A sector whose file a mod gives tells no reach:
++/// its own heights and objects may reach further than the index's, which tells the original's.
+ pub fn read_world(assets: &Path) -> Result<World> {
+     let index = assets.join("world").join(opensacred_data::world::INDEX);
+     let text =
+         files::read_to_string(&index).with_context(|| format!("reading {}", index.display()))?;
+-    ron::from_str(&text).with_context(|| format!("parsing {}", index.display()))
++    let mut world: World =
++        ron::from_str(&text).with_context(|| format!("parsing {}", index.display()))?;
++    for entry in &mut world.sectors {
++        if files::modded(assets.join("world").join(&entry.file)) {
++            entry.reach = None;
++        }
++    }
++    Ok(world)
+ }
+ 
+ /// Reads sector `(x, y)`; `None` where the grid has no sector.
+diff --git a/crates/opensacred-game/src/world_map.rs b/crates/opensacred-game/src/world_map.rs
+index 5603ffc3..20e058ca 100644
+--- a/crates/opensacred-game/src/world_map.rs
++++ b/crates/opensacred-game/src/world_map.rs
+@@ -986,6 +986,17 @@ pub fn pixel(at: Vec2) -> Vec2 {
+     crate::minimap::iso(at) * SCALE + OFFSET
+ }
+ 
++/// The map's pixel of the iso plane's point `iso` (the original's screen at zoom 1), and the iso
++/// plane's point of the map's pixel `pixel`: [`pixel`] after `minimap::iso`, and its inverse.
++pub fn pixel_of_iso(iso: Vec2) -> Vec2 {
++    iso * SCALE + OFFSET
++}
++
++/// The iso plane's point of the map's pixel `pixel` ([`pixel_of_iso`]'s inverse).
++pub fn iso_of_pixel(pixel: Vec2) -> Vec2 {
++    (pixel - OFFSET) / SCALE
++}
++
+ /// The scroll held within the map.
+ fn clamped(scroll: Vec2) -> Vec2 {
+     scroll.clamp(Vec2::ZERO, SIZE - bar::SCREEN)
+diff --git a/docs/10-game-tools.md b/docs/10-game-tools.md
+index b9abfd6d..a572e356 100644
+--- a/docs/10-game-tools.md
++++ b/docs/10-game-tools.md
+@@ -164,6 +164,7 @@ The line is split at blanks, single or double quotes keeping blanks within a wor
+ | `state` | the app's state, the hero, the clock, the frames, the drops nearest the hero, the compass's targets (the overlay's values) | |
+ | `seed` | the run's seed of its rolls and the game's (#1644) | `--seed` |
+ | `creatures [RADIUS]` | the creatures within RADIUS cells of the hero (20), the nearest first: an id, the type, the cell (and the floor inside), the health, the level, hostile or peaceful, awake, fighting, a champion or a boss, dying, a dialogue; as the original's driver lists them (#523) | |
++| `open [RADIUS]` | the hero opens the nearest container within RADIUS cells (5) that it may open, as a click on it does: it walks there, opens it and throws what it holds (`containers::open_nearest`) | |
+ | `doings [RADIUS]` | the named creatures within RADIUS cells of the hero (20), the nearest first: the id, the name a save refers to it by (`names`), the distance in cells and what it is doing as a save keeps it (`doings::Doing`, #3756) | |
+ | `unsaved [RADIUS]` | the named creatures within RADIUS cells of the hero (20), the nearest first, each with the components of the game it bears that neither a save keeps nor a load makes again (`doings::SAVED`, `doings::DERIVED`, #3756): what a save still loses of it | |
+ | `stashes [RADIUS]` | the hidden stashes and the scripts' mouse events within RADIUS cells of the hero (20), the nearest first: each its cell, its function, its text's name, its uses and its look, and their count in all (#1518, #1584) | |
+@@ -317,3 +318,53 @@ Every key is in a file of its own, `controls.toml` beside `settings.toml` (#1553
+ 
+ F10 shows these keys in the game, with the console's, by where the keys work (a module `help`, 2026-10-19, #196); the command `keys on|off` shows and hides it.
+ Its words are Fluent messages of `crates/opensacred-game/text/en-US/help.ftl`, embedded in the game, the game's own texts beside the original's converted `global.ftl` (`own_texts`, #1986).
++
++## 10. The map editor
++
++`--editor PROJECT` runs the map editor instead of the game (the module `editor`, its data in the crate `opensacred-mapedit`): the world drawn by the game's own renderer, by full daylight, the sectors that the view meets built as it moves.
++The project is a folder of its own, made where there is none: `project.ron` (what it was made for, the assets and the editor's program it was last opened with, whether agents may save), `layer/` (the saved changes, laid out as the assets', which the editor reads before the assets), `unsaved/` (the sectors changed and not saved, laid out the same, written at every step), `history/` (the steps to undo and to redo, the journal of who did what, the saves' backups), `profile/` (the settings, keys, saves and logs of playing the map), `cache/` (the tile sets mined from the world, with their colours) and `lock` with `lock.json` (the one writer at a time: the editor while it runs, else a tool for one operation).
++`--editor-at X,Y` opens it at a sector, 51,42 by default, and `--mod DIR` puts a directory of changed files before the assets of any run, the game's too, read anew at every use.
++The arrows or WASD, a drag of the right or middle button or two fingers on a trackpad move the view; the wheel, a pinch or Command with two fingers zoom it, 0.5 to 3.
++A left click chooses the cell under the pointer, its height taken into account, and the object of the smallest picture there, which the inspector at the right tells; Esc lets them go.
++M shows the world overview, the world map with every sector of the grid over it, the dungeons purple, where a click goes to the place under it; G shows the cells' grid and the sectors' borders; B, H, T and C tint the cells by what blocks them, by their heights, by their ground's nature and by their ground's special codes; R takes the buildings' roofs off.
++The panel at the left holds the tools, V inspect, P brush, U rectangle, F fill and I eyedropper, the brush's size, 1 to 15 cells a side ([ and ]), and what they paint, 1 to 9, 0, - and =: the tiles, the blends, the blocked cells, the ground's nature, a settlement's ground, the heights, the light, the water, the objects, the areas, the stamps and the life.
++The tiles' palette lists the world's tile sets, the most used first, by nature, with the blends' art and the decals apart (`opensacred_mapedit::catalog`); a set is laid by the 4 × 4 pattern of its diamonds that the world lays it by, or one of its 18 diamonds alone, and takes the cells' blends off unless told to keep them.
++The blends lay the set chosen over the ground through one of the world's 431 masks, or through its own alpha as a decal, up to 8 a cell, or take them off.
++The blocked cells are walkable, blocked to walkers with arrows flying over, or solid; the cells of a stair, a door, a teleport or an entrance keep their codes, and the cells under water keep their nature.
++The eyedropper, or Option with a click, takes a cell's whole look, its tile, its blends and its nature, for the brush to lay.
++The heights, the light and the water shape the land (`opensacred_mapedit::relief`, the module `editor::land`): heights and light belong to the corners between the cells, which the cells about a corner share across the sectors' borders, so the tools change the corners of the cells they cover, and with a soft edge those up to 8 corners beyond, less the farther.
++The heights rise, sink, smooth toward the corners about them, or flatten to the height of the cell where the stroke begins, in the world's steps of 5 pixels from −125 to 125; a stroke moves a corner once, from where it was; where creatures stand (the second heights) follows the ground where it stood on it, and bridges and walkways stay; the corners of buildings' cells and doors stay unless let go; the objects stay where they are.
++The light darkens or lightens a step of 20, takes a level, or smooths, from 255, full light, down to 15.
++The water lays a sector's liquid 1 or 2 (`WATERA`, `WATERB`) over the cells, blocked with arrows flying over or walkable (a ford), digs its bed as deep as chosen and its banks half as deep, or takes it off, leaving a ground type and its bed filled to the ground's level; the cells of stairs, doors, teleports, entrances and bridges stay dry; the panel tells the sector in the view's middle's two liquid materials, of the original's 14, and changes them as a step of its own.
++The objects (`opensacred_mapedit::objects`, the module `editor::objects`) are the world's trees, bushes, rocks, fences, ground details and buildings' parts: their types are mined from the world's sectors the first time, some three seconds, and kept in the project's `cache/objects.ron`, where the agents' tools find them too.
++The palette lists the types with their pictures, the most used first, by a search typed into its box (English words such as tree, bush, rock, fence or barrel, or the names the world's makers gave them, mostly German) and by group: trees, plants, rocks, walls and fences, ground details, buildings' parts, other; a click chooses a type, Shift-click mixes several.
++An object stands where its type's objects stand from their cell (each of a sprite's type at one place, a ground detail about its cell's middle), lifted by the ground's height there, and blocks the cells its type mostly blocks where it stands in the open (its footprint: a tree its trunk's cell or a few, solid; a fence or a bush its own, open to arrows), unless told to leave the cells alone; one taken away from the open frees the cells that no other object's footprint holds, while within a forest, whose floor the world's makers blocked whole, they stay blocked.
++The world paints a tree's trunk base, its roots and the soil about it as decals on the cells about its foot, the same tiles about every tree of a type, and its sprite ends above them: an object's ground stamp, the decals that most objects of its type have about them, is laid with it, moved with it and taken off with it, a decal kept while another object's stamp holds it.
++On the objects' layer the inspect tool chooses objects, a click one, Shift-click more, a drag over the ground a box of them, and a drag of a chosen one moves them by whole cells; Delete or Backspace takes the chosen away, Command-D copies them a cell down, and the palette's buttons do the same and move them a cell each way.
++The brush places the type chosen on the cell clicked and on each cell it crosses, a fence's row, or when larger scatters the types chosen over its square at the palette's density (5 to 100 % of the free cells: walkable, of no building, without an object of their own); the rectangle and the fill scatter them; with "Take away instead" they take objects away, of the types chosen if any; the eyedropper, or Option with a click, takes an object's type.
++Objects rise and sink with the land under them; a building's own objects (its anchor, its floors, a teleport) are left alone, and nothing is placed in a building's cells.
++The areas (`opensacred_mapedit::areas`, the module `editor::areas`) are the places of the world's grid and their entries in the world's index: a click of the areas' layer chooses the area under the pointer, or the empty place of the grid there, outlined; the panel tells the area's id, its music by its name, its region, its weather, its ambience (the fliers over the camera and the ambient loop) and whether it is a dungeon (a grey light at every hour), and steps each through the values that the world's areas take (26 musics, 56 regions, 6 mixes of weather).
++"Create an area here" makes an area on an empty place: the next id after the world's, a file named as the converter names the sectors', the properties and the liquids of the area beside it, and the commonest ground of that area laid by its pattern, flat and fully lit, the corners of its border at the heights and the light of the land about it, so that it meets it without a step.
++An area the map made may be taken away again (the world's own stay), and each of these is a step to undo; saving writes the world's index with the map's areas into `layer/world/world.ron`, which the game reads in place of the assets', and the record of the map's areas into `layer/areas.ron`.
++The stamps (`opensacred_mapedit::pieces`, the module `editor::stamps`): on the stamps' layer the rectangle copies the cells from where the button went down to where it came up, up to 256 a side, with their objects and the buildings wholly among them (their records, their floors' inside layers and their objects; a building cut by the rectangle stays out, its cells and its objects with it), and the brush pastes the copy with its top corner on the cell clicked, outlined under the pointer, as one step.
++A paste lays the parts chosen, the ground, the heights, the light, the ways and the objects, takes away the objects of the cells laid over where it lays objects, and lifts the objects by the ground's height where they land; the cells about it take the heights and the light of the corners they share with it (a building's cells keep their heights), so that it meets the land without a step; it is refused over a building's cells, or where it would cut a building across an area's border, and a building pasted keeps its doorways open, since the doors are the scripts'.
++The copy is kept as the project's stamp under a name typed (`stamps/NAME.stamp`), the panel lists the stamps, a click takes one to paste, and two clicks of its cross take it away.
++The life (`opensacred_mapedit::life`, the modules `editor::life` and `life`) is what a map adds to the world's creatures and things, kept as `life/placements.ron` in the project's layer: creatures, the monsters and the characters, items lying on the ground, chests, and portals.
++The palette lists the creatures', the items' and the chests' types that have a model, by the names the game gives them and a search typed, the creatures that attack the heroes as they are made marked as foes; the brush places the type chosen on the cell clicked: a creature, or a group of up to 12 on the free cells about it, of its area's level or one chosen, a boss or not, hostile, peaceful or as its type is made; an item; a chest, which gives a value's run of random items and gold as the world's chests give, and random items; a portal, by its cell and then the cell it leads to, back too unless told.
++The inspect tool chooses the thing on a cell, which Delete takes away; the layer outlines the things, the foes red, the others green, the items yellow, the chests orange, the portals purple; each placing is a step to undo, one thing a walkable cell.
++The game makes the life as a game starts or loads (`life::add`): each creature, item and chest through the same records as the start script's (`CreateNPC`, `CreateObj`, `npcs::Npcs::add`), after them and before a save's, so that a save keeps them as it keeps the world's own (a creature killed stays dead, an item taken stays taken, a chest opened stays empty); a chest fills by its own `FillChest`s as it opens (`life::Fills`, `containers`); a portal puts the hero on its other cell as the hero steps on its own, as the scripts' base triggers do.
++A type the game cannot place is passed over, as a script's is; a save made before the map's life changed may find its things in other places.
++A sector a mod gives (`--mod`, a project's `layer/`) is taken to draw as far past its cells as any sector may, since its heights and objects may reach further than the world's index tells (`terrain::read_world`).
++A gesture of the left button is one step: Command-Z undoes it, Shift-Command-Z redoes it, up to 200, kept on disk so that they outlast the editor; Command-S saves the sectors changed into `layer/world/sectors/`, each checked first to read back as written and to name no tile sheet that the world lacks, the files it replaces backed up.
++A sector changed is drawn again as it changes and kept in `unsaved/` as the step ends; the window's title and the status line tell what is not saved, and closing the window then asks whether to save it ("Don't save" drops it).
++"Playtest here" starts a game of its own process at the sector in the view's middle, with `unsaved/` and `layer/` before the assets, and its profile's settings and saves.
++The console's `ed` commands do the same from a script or from afar: `ed goto X,Y`, `ed zoom Z`, `ed info`, `ed cell X,Y`, `ed select X,Y`, `ed overlay none|blocked|heights|ground|special|settlement`, `ed grid on|off`, `ed roofs on|off`, `ed map on|off`, `ed playtest`, `ed tool`, `ed layer`, `ed size N`, `ed art SHEET [DIAMOND]`, `ed mask [TILE]`, `ed way walkable|arrows|solid`, `ed nature N`, `ed settlement on|off`, `ed land raise|lower|smooth|flatten`, `ed amount PIXELS`, `ed soft CORNERS`, `ed buildings on|off`, `ed shade darken|lighten|set|smooth [LEVEL]`, `ed water add|remove [--slot 1|2] [--nature N]`, `ed depth PIXELS`, `ed ford on|off`, `ed material SLOT MATERIAL`, `ed objects [WORDS] [--group G]`, `ed object TYPE [VARIANT] [--add]`, `ed density PERCENT`, `ed block on|off`, `ed remove on|off`, `ed choose X,Y [SLOT] [--add]`, `ed choose-box X,Y X,Y [--add]`, `ed chosen`, `ed take-away`, `ed shift DX,DY`, `ed copy DX,DY`, `ed area X,Y`, `ed area-new [--like X,Y]`, `ed area-set [--music NAME|N] [--region N] [--weather-from X,Y] [--ambience N] [--dungeon on|off]`, `ed area-step music|region|weather|ambience [--back]`, `ed area-delete`, `ed region-copy X,Y X,Y`, `ed paste X,Y`, `ed parts ground,heights,light,ways,objects`, `ed stamp-save NAME [--replace]`, `ed stamps`, `ed stamp NAME`, `ed stamp-delete NAME`, `ed life creature|item|chest|portal [TYPE]`, `ed life-find WORDS`, `ed life-set [--count N] [--level N] [--boss on|off] [--side default|hostile|peaceful] [--value N] [--randoms N] [--back on|off]`, `ed life-list`, `ed life-delete ID`, `ed paint X,Y [X,Y]` (what the tool does there), `ed undo`, `ed redo`, `ed save`, `ed revert`, `ed tiles` and `ed close`; `wait ready` waits for the view's sectors in a script.
++
++### Agents
++
++`opensacred-mapedit` (the crate `opensacred-mapedit`'s program, the skill `mapedit`) runs the editor's operations (`opensacred_mapedit::ops`) without its window, for AI agents and scripts: `opensacred-mapedit --project DIR [--author NAME] [--assets DIR] call '{"op": …}'` runs one and prints its JSON reply, `tools` lists them with their arguments' schemas, and `mcp` serves them over the Model Context Protocol on standard input and output.
++The operations are `describe`, `project_status`, `area_info`, `cell_get`, `cells_query`, `objects_list`, `tiles_list`, `tile_describe`, `paint` (tiles, blends, blocked, ground or settlement over cells, a rectangle, a line, a polygon, a fill, a brush or a stroke; `dry_run`; more than 65,536 cells only with `confirm_large`), `terrain_raise`, `terrain_lower`, `terrain_smooth`, `terrain_flatten`, `light_paint` and `water_paint` (the land tools over the same shapes, with a soft edge), `objects_catalog` (the types the tools place, by query and group, with a sheet of their pictures), `object_place` (one object on a cell, or types scattered over a shape at a density), `object_move`, `object_copy` and `object_delete` (objects named by their cells and slots, or those of a region of a type, a group or a query; more than 5,000 only with `confirm_large`), `areas_list` (the musics, regions, weathers and ambiences that the world's areas take, the next id and the areas the map made), `area_create` (an area on an empty place, like one beside it or one named), `area_set` (an area's music by number or name, region, weather taken from another area, ambience and dungeon), `area_delete` (an area the map made, with `confirm`), `region_copy` (a rectangle of cells with its objects and whole buildings laid elsewhere, the parts chosen), `stamp_save`, `stamps_list`, `stamp_apply` and `stamp_delete` (with `confirm`), `life_catalog` (the creatures', items' and chests' types that the life places, by name, query and foe), `creature_add` (a creature, or a group of up to 30, with its level, boss and side), `item_add`, `chest_add` (with the items, the value and the random items it gives), `portal_add`, `life_list`, `life_move` and `life_delete`, `undo`, `redo`, `history`, `validate`, `save`, `revert` (with `confirm`), `backups`, `restore`, `diff`, `render` (a diagram map seen from above by tiles, ground, blocked cells, heights, light, changes, settlement or objects, as a PNG or as text), `view` (a true view, as the game draws it), `playtest` and `game_cell`; the program adds `editor_open`, `editor_close` and `game_quit`.
++An operation is one step to undo, made in its author's name and recorded in the journal; an agent saves only where `project.ron` lets agents save.
++While the editor runs it holds the project's lock with the port of its remote control, where `opensacred/editor` takes the operations (`editor::agent`): the program sends them there, the sectors shown change at once and the status line tells the author, and a view is drawn by a camera of its own into an image, which works with the window hidden or covered.
++Otherwise the program runs them on the project's files under the lock (`opensacred_mapedit::headless`); a game started by `playtest` is a process of its own, hidden and muted unless asked, whose port `profile/playtest.json` records for `game_cell`.
++The console's `ed info` ends its first line with `ready` once the view's sectors are drawn, and `ed close` closes the editor as the window's button does.
+diff --git a/docs/11-code-map.md b/docs/11-code-map.md
+index c4830493..37326147 100644
+--- a/docs/11-code-map.md
++++ b/docs/11-code-map.md
+@@ -200,6 +200,26 @@ A file's line is changed by changing its header.
+ - `crates/opensacred-game/src/dwarf_fires.rs`: The Dwarf's guns' sights at his cannon's muzzle
+ - `crates/opensacred-game/src/dwarf_greeds.rs`: The look of the Dwarf's greed
+ - `crates/opensacred-game/src/dwarf_magics.rs`: The look of the dwarves' magic
++- `crates/opensacred-game/src/editor.rs`: The map editor
++- `crates/opensacred-game/src/editor/agent.rs`: The map's operations in the editor
++- `crates/opensacred-game/src/editor/areas.rs`: The areas of the world's grid in the editor
++- `crates/opensacred-game/src/editor/camera.rs`: The editor's camera
++- `crates/opensacred-game/src/editor/commands.rs`: The editor's console commands
++- `crates/opensacred-game/src/editor/edits.rs`: The map's edits in the editor
++- `crates/opensacred-game/src/editor/land.rs`: The editor's land tools
++- `crates/opensacred-game/src/editor/life.rs`: The map's life in the editor
++- `crates/opensacred-game/src/editor/objects.rs`: The objects in the editor
++- `crates/opensacred-game/src/editor/overlays.rs`: The editor's overlays over the world
++- `crates/opensacred-game/src/editor/palette.rs`: The editor's left panel
++- `crates/opensacred-game/src/editor/pick.rs`: What the editor's pointer is over and what it has chosen
++- `crates/opensacred-game/src/editor/playtest.rs`: Playing the map
++- `crates/opensacred-game/src/editor/stamps.rs`: Copying, pasting and stamps in the editor
++- `crates/opensacred-game/src/editor/thumbs.rs`: Small pictures for the editor's palette
++- `crates/opensacred-game/src/editor/tiles.rs`: The world's tile sets for the editor's palette
++- `crates/opensacred-game/src/editor/tools.rs`: The editor's tools
++- `crates/opensacred-game/src/editor/ui.rs`: The editor's bars and inspector
++- `crates/opensacred-game/src/editor/view.rs`: The sectors that the editor shows
++- `crates/opensacred-game/src/editor/worldmap.rs`: The editor's world overview
+ - `crates/opensacred-game/src/effects.rs`: The creatures' effects
+ - `crates/opensacred-game/src/effects.wesl`: The effects' vertex shader
+ - `crates/opensacred-game/src/element_stones.rs`: The element stones' looks
+@@ -285,6 +305,7 @@ A file's line is changed by changing its header.
+ - `crates/opensacred-game/src/layer.wesl`: A band of the interface
+ - `crates/opensacred-game/src/lens_creatures.rs`: The creatures in the lens of the world map and of the overview
+ - `crates/opensacred-game/src/level_sparks.rs`: The sparks of a level-up
++- `crates/opensacred-game/src/life.rs`: The life that a map adds to the world
+ - `crates/opensacred-game/src/light_blades.rs`: The look of the Seraphim's blades of light
+ - `crates/opensacred-game/src/light_strikes.rs`: The light strikes
+ - `crates/opensacred-game/src/lightning_strikes.rs`: The look of the lightning 13
+@@ -444,6 +465,32 @@ A file's line is changed by changing its header.
+ 
+ - `crates/opensacred-locate/src/lib.rs`: Finding the installation of Sacred Gold 2.28
+ 
++## `crates/opensacred-mapedit`
++
++- `crates/opensacred-mapedit/src/areas.rs`: The areas of the world's grid that a map makes and their properties
++- `crates/opensacred-mapedit/src/catalog.rs`: The tile sets that the world's ground is painted with, mined from its sectors
++- `crates/opensacred-mapedit/src/coords.rs`: The world's coordinates
++- `crates/opensacred-mapedit/src/describe.rs`: The tile sets told in words for those that do not look at pictures
++- `crates/opensacred-mapedit/src/doc.rs`: The sectors a map's edits changed, and their history
++- `crates/opensacred-mapedit/src/headless.rs`: The operations' place without the editor's window
++- `crates/opensacred-mapedit/src/history.rs`: The edits' history
++- `crates/opensacred-mapedit/src/inspect.rs`: What a sector's cell or static object is
++- `crates/opensacred-mapedit/src/launch.rs`: Starting the editor's program for the tools
++- `crates/opensacred-mapedit/src/lib.rs`: The map editor's data and operations, with no engine
++- `crates/opensacred-mapedit/src/life.rs`: The life that a map adds to the world
++- `crates/opensacred-mapedit/src/main.rs`: `opensacred-mapedit`: the map editor's operations without its window
++- `crates/opensacred-mapedit/src/objects.rs`: The static objects that the editor places
++- `crates/opensacred-mapedit/src/ops.rs`: The map's operations, one set for every way in
++- `crates/opensacred-mapedit/src/paint.rs`: What the editor's ground tools paint on a cell
++- `crates/opensacred-mapedit/src/pieces.rs`: Pieces of the map
++- `crates/opensacred-mapedit/src/project.rs`: A map project
++- `crates/opensacred-mapedit/src/relief.rs`: The land's tools
++- `crates/opensacred-mapedit/src/rpc.rs`: A client of the game's remote control
++- `crates/opensacred-mapedit/src/schematic.rs`: Diagram maps of a region of cells
++- `crates/opensacred-mapedit/src/store.rs`: The assets as the tools read them without the game
++- `crates/opensacred-mapedit/src/validate.rs`: The checks a sector passes before the editor writes it
++- `crates/opensacred-mapedit/src/workspace.rs`: A project's working state on disk, which the editor and the agents' tools share
++
+ ## `crates/opensacred-oracle`
+ 
+ - `crates/opensacred-oracle/src/fight.rs`: The vector sets of the fight's formulas

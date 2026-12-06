@@ -1,0 +1,4 @@
+/target/
+# OpenSacred's tree that scripts/build-editor.sh builds the editor in, and its programs.
+/build/
+/dist/
